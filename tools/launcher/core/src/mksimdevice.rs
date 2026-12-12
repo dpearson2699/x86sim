@@ -269,6 +269,17 @@ impl Flags<'_> {
     }
 }
 
+/// The recorded Bridge, or x86Sim's own when its files are gone since the boot chose it: Apple's parts replaced by a
+/// concurrent download-xcode, the stand-in's build missing from this checkout
+fn usable_bridge(b: crate::applesim::Bridge) -> crate::applesim::Bridge {
+    use crate::applesim::Bridge;
+    match b {
+        Bridge::Apple(p) if !p.join("Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist").is_file() => Bridge::Own,
+        Bridge::Standin(p) if !p.is_file() => Bridge::Own,
+        b => b,
+    }
+}
+
 /// x86Sim's stand-in for CoreSimulatorBridge (`program`: host/simbridge's build for the platform) as the job Apple's
 /// plist describes (label, KeepAlive) with only the service x86Sim's clients use, host_support
 fn standin_bridge(c: &Ctx, program: &Path) -> LaunchJob {
@@ -713,10 +724,7 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     // parts gone in between (a concurrent download-xcode replacing them): x86Sim's own, so the phone still has them
     let bridge = env.get(crate::applesim::BRIDGE_USE).and_then(crate::applesim::Bridge::parse)
         .unwrap_or_else(|| crate::applesim::bridge(platform.key(), env.get("X86SIM_BRIDGE").unwrap_or_default()));
-    let bridge = match bridge {
-        crate::applesim::Bridge::Apple(p) if !p.join("Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist").is_file() => crate::applesim::Bridge::Own,
-        b => b,
-    };
+    let bridge = usable_bridge(bridge);
     let mut flags = Flags { runtime: &runtime, data: &data, domains: HashMap::new() };
     for job in jobs {
         match Job::parse(job) {
@@ -1108,6 +1116,22 @@ mod tests {
         assert_eq!(locale(&e("C.UTF-8")), "en_US");
         assert_eq!(locale(&e("sr_RS@latin")), "sr_RS");
         assert_eq!(locale(&Env::default().set("LANG", "fr_FR").set("LC_ALL", "")), "fr_FR");
+    }
+
+    #[test]
+    fn missing_bridge_files_fall_back_to_our_own() {
+        use crate::applesim::Bridge;
+        let d = std::env::temp_dir().join(format!("mksim-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Library/LaunchDaemons")).unwrap();
+        assert_eq!(usable_bridge(Bridge::Apple(d.clone())), Bridge::Own);
+        assert_eq!(usable_bridge(Bridge::Standin(d.join("simbridge"))), Bridge::Own);
+        std::fs::write(d.join("Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist"), "x").unwrap();
+        std::fs::write(d.join("simbridge"), "x").unwrap();
+        assert_eq!(usable_bridge(Bridge::Apple(d.clone())), Bridge::Apple(d.clone()));
+        assert_eq!(usable_bridge(Bridge::Standin(d.join("simbridge"))), Bridge::Standin(d.join("simbridge")));
+        assert_eq!(usable_bridge(Bridge::Own), Bridge::Own);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

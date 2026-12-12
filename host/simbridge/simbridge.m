@@ -71,6 +71,7 @@ typedef struct { double width, height; } size2;
 - (instancetype)initWithExplanation:(NSString*)why;
 - (instancetype)initWithPredicate:(id)pred context:(id)ctx;
 - (instancetype)initWithDelegate:(id)delegate;
+- (instancetype)initWithTarget:(id)target context:(id)ctx;
 @end
 static id<SBInits> alloc_(NSString* name) { return (id<SBInits>)[cls(name) alloc]; }
 
@@ -125,6 +126,11 @@ static NSData* archive(id o) {
 	return d;
 }
 
+// a request object's values, by class (a value of another class reads as absent)
+static NSNumber* number(id v) { return [v isKindOfClass:NSNumber.class] ? v : nil; }
+static BOOL truth(id v) { return [number(v) boolValue]; }
+static id ofClass(id v, Class c) { return [v isKindOfClass:c] ? v : nil; }
+
 static NSString* str(hs_args* a, int k) { return [NSString stringWithUTF8String:a->s[k]] ?: @""; }
 
 #include "apps.m"
@@ -164,7 +170,19 @@ static void handle(mach_msg_header_t* h) {
 			answer r = { 0 };
 			NSMutableArray* keep = [NSMutableArray array];
 			uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-			routines[rt->id - HS_BASE](&a, &r, keep);
+			// an Objective-C exception in a routine (a request object of the wrong shape: a dictionary where a number
+			// was expected, ...) answers EINVAL instead of ending the process with every other request in it
+			@try {
+				routines[rt->id - HS_BASE](&a, &r, keep);
+			} @catch (id e) {
+				NSString* why = [e respondsToSelector:@selector(reason)] ? [e reason] : [e description];
+				LOG("%s: exception: %s", rt->name, why.UTF8String);
+				NSError* err = posixError(EINVAL, @"Invalid request", why);
+				[keep addObject:err];
+				r = (answer){ 0 };
+				r.obj0 = err;
+				if (strchr(rt->out, 'o') == NULL) r.kr = KERN_INVALID_ARGUMENT;
+			}
 			LOG("%s: kr %d%s%s (%llu ms)", rt->name, r.kr, r.obj0 ? " " : "",
 				r.obj0 ? [[r.obj0 description] substringToIndex:MIN((NSUInteger)300, [[r.obj0 description] length])].UTF8String : "",
 				(unsigned long long)((clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000));
@@ -173,7 +191,8 @@ static void handle(mach_msg_header_t* h) {
 			rep.i = r.i;
 			rep.value = r.value;
 			id objs[2] = { r.obj0, r.obj1 };
-			for (int k = 0; k < 2; k++) {
+			// an error RetCode is the bare reply (no objects); no reply port: nothing to send them to
+			for (int k = 0; k < 2 && !r.kr && h->msgh_remote_port; k++) {
 				datas[k] = archive(objs[k]);
 				if (!datas[k].length) continue;
 				// out of line, given to the receiver (deallocate: TRUE in the descriptor), as the Bridge's obj_to_wire
@@ -192,9 +211,10 @@ static void handle(mach_msg_header_t* h) {
 		: MACH_SEND_INVALID_DEST;
 	if (kr != MACH_MSG_SUCCESS) {
 		LOG("reply to %d not sent: 0x%x", h->msgh_id, kr);
-		// what the kernel didn't take: the reply right, the answer's memory
-		if (o->msgh_remote_port) mach_port_deallocate(mach_task_self(), o->msgh_remote_port);
-		for (int k = 0; k < 2; k++) if (rep.obj[k]) vm_deallocate(mach_task_self(), (vm_address_t)rep.obj[k], rep.obj_len[k]);
+		// as libdispatch's MIG server: a reply that timed out came back to this process (its right and its objects'
+		// memory at the addresses the kernel wrote into it), one to a dead port was not taken; both are destroyed from
+		// the message itself (the original addresses may be gone already)
+		if (kr == MACH_SEND_INVALID_DEST || kr == MACH_SEND_TIMED_OUT) sb_mach_msg_destroy(o);
 	}
 	// the rest of the request (its object's memory, any other right or voucher it carried), as MIG servers do: the
 	// reply right is gone (moved into the reply, or released above)

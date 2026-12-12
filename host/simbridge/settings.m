@@ -316,7 +316,7 @@ ROUTINE(set_user_interface_style) {
 	NSDictionary* o = unarchive(a);
 	id m = styleMode();
 	if (!m) { ANSWER(obj0, posixError(ENOTSUP, @"Runtime does not support userInterfaceStyle", nil)); return; }
-	if (![o isKindOfClass:NSDictionary.class] || !o[@"CurrentStyle"]) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, empty dictionary", nil)); return; }
+	if (![o isKindOfClass:NSDictionary.class] || !number(o[@"CurrentStyle"])) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, empty dictionary", nil)); return; }
 	long v = [o[@"CurrentStyle"] integerValue];
 	// automatic (100 in UIUserInterfaceStyleMode): what the system suggests now
 	if (v == 100 && [m respondsToSelector:sel_getUid("suggestedAutomaticModeValue")]) v = MSG(long, id, SEL)(m, sel_getUid("suggestedAutomaticModeValue"));
@@ -342,7 +342,7 @@ ROUTINE(set_increase_contrast_enabled) {
 	void (*set)(unsigned char) = dlsym(ax(), "_AXSSetDarkenSystemColors");
 	if (!set) { ANSWER(obj0, posixError(ENOTSUP, @"Runtime does not support increased contrast", nil)); return; }
 	if (![o isKindOfClass:NSDictionary.class] || !o[@"CurrentMode"]) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, empty dictionary", nil)); return; }
-	const long v = [o[@"CurrentMode"] integerValue];
+	const long v = [number(o[@"CurrentMode"]) integerValue];
 	if (v != 1 && v != 2) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, invalid mode", nil)); return; }
 	set(v == 2);
 }
@@ -370,7 +370,7 @@ ROUTINE(set_content_size_category) {
 	void (*extended)(unsigned char) = dlsym(ax(), "_AXSSetLargeTextUsesExtendedRange");
 	if (!set) { ANSWER(obj0, posixError(ENOTSUP, @"Runtime does not support dynamic text", nil)); return; }
 	if (![o isKindOfClass:NSDictionary.class] || !o[@"CurrentSizeCategory"]) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, empty dictionary", nil)); return; }
-	const long v = [o[@"CurrentSizeCategory"] integerValue];
+	const long v = [number(o[@"CurrentSizeCategory"]) integerValue];
 	if (v < 1 || v > 12) { ANSWER(obj0, posixError(EINVAL, @"Invalid request, invalid content size", nil)); return; }
 	if (extended) extended(v >= 8);
 	set((__bridge CFStringRef)sizeCategories()[v - 1]);
@@ -512,7 +512,7 @@ static NSLock* locationLock(void) {
 	dispatch_once(&once, ^{ l = [NSLock new]; });
 	return l;
 }
-#define LOCATION(...) do { id m = simManager(); [locationLock() lock]; __VA_ARGS__; [locationLock() unlock]; } while (0)
+#define LOCATION(...) do { id m = simManager(); [locationLock() lock]; @try { __VA_ARGS__; } @finally { [locationLock() unlock]; } } while (0)
 
 // -> o [{name, localizedName}]: availableScenarios and localizedNameForScenario:
 ROUTINE(get_available_location_scenarios) {
@@ -572,7 +572,9 @@ ROUTINE(set_location_lat_lon) {
 static BOOL positive(double v) { return v > 0 && isnormal(v); }
 ROUTINE(set_location_waypoints) {
 	NSArray* p = unarchive(a);
-	if (![p isKindOfClass:NSArray.class] || p.count <= 3) {
+	BOOL numbers = [p isKindOfClass:NSArray.class];
+	for (id x in numbers ? p : @[]) numbers = numbers && number(x);
+	if (!numbers || p.count <= 3) {
 		ANSWER(obj0, [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:@{ NSLocalizedDescriptionKey: @"Invalid waypoints" }]);
 		return;
 	}

@@ -91,7 +91,7 @@ simbridge)
 	# answering host_support; docs/protocols/BRIDGE.md). Frameworks by name at run time: one source for every platform.
 	tar cf - -C "$X/host/simbridge" simbridge.m apps.m settings.m hswire.h simbridge.entitlements | build_exe a64simbridge "$X/host/simbridge/arm64$SUF/simbridge" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations \
-		-fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,simbridge.entitlements -o simbridge simbridge.m" ;;
+		-fobjc-arc -fobjc-arc-exceptions -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,simbridge.entitlements -o simbridge simbridge.m" ;;
 netconfig)
 	# Speed 26: the host network configuration into com.x86sim.host-configd (mksimdevice skips the job when this build
 	# is missing: the arm64 phone then had no network state and every request failed "offline", -1009)

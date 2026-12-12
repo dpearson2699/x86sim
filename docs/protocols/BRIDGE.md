@@ -310,7 +310,13 @@ written from the interface and the behaviour above, calling the same in-phone se
 and errors, with these differences:
 
 - Requests run concurrently (a receive thread, a concurrent queue, each reply sent when its routine is done): a launch
-  waiting for a debugger or a slow terminate does not hold the others.
+  waiting for a debugger or a slow terminate does not hold the others. A request object of the wrong shape is
+  answered EINVAL (values are read by class; an Objective-C exception in a routine becomes an EINVAL answer, a held
+  lock released) instead of ending the process with the requests in it (`tests/simbridge/malformed.sh` on a phone).
+  A reply that can't be sent is destroyed from the message itself, as libdispatch's MIG server does.
+- Entitlements: Apple's Bridge's own (without its backlight and iCloud Drive ones, routines not done here), plus
+  RunningBoard's process-state and terminateprocess for the terminate below. No InstallCoordination overrides: like
+  Apple's, it can't uninstall a system app (refused first when LaunchServices says the app can't be deleted).
 - `open_url` opens the app that claims the URL through FrontBoard with the URL as payload (LaunchServices' open from a
   launchd job made lsd abort here); no app: LaunchServices' LSApplicationWorkspaceErrorDomain 115, as Apple's Bridge
   answers (observed).
@@ -319,9 +325,10 @@ and errors, with these differences:
   nothing to terminate" at once. (Apple's Bridge waits for FrontBoard's completion, which on visionOS never comes.)
 - `launch_app` also retries an open FrontBoard completes with neither process nor error (it came while FrontBoard
   still ended the app: a terminate and launch in a row), and finds the pid through RunningBoard then.
-- `uninstall_app` uses InstallCoordination's waiting variant (`...requestUserConfirmation:waitForDeletion:error:`).
-- `install_app_data_container` replaces the container's contents in place after ending the app (no staging
-  container).
+- `install_app_data_container` holds RunningBoard's termination assertion on the app as the Bridge does, copies the
+  package into a staging directory beside the container (with containermanagerd's metadata file) and swaps it in with
+  two renames (the Bridge stages through containermanagerd's `container_replace`); a failure before the swap leaves the
+  old data. One replacement at a time per app, and the stand-in's launches of that app wait for it.
 - Not done, answered with the Bridge's own error for a platform without them: `set_status_bar_overrides` (ENOTSUP;
   get answers no overrides; x86Sim's status bar goes through SystemStatus in `devctl.m`), `set_carplay_state`,
   `set_backlight_active`. `add_media` adds Live Photo halves as separate assets.

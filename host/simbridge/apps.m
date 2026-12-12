@@ -16,6 +16,17 @@ static int runningPid(NSString* bid) {
 }
 static BOOL running(NSString* bid) { return runningPid(bid) >= 0; }
 
+// One replacement at a time per app, and no launch of it from this Bridge meanwhile (launch_app waits for it)
+static NSLock* appLock(NSString* bid) {
+	static NSMutableDictionary* locks;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{ locks = [NSMutableDictionary dictionary]; });
+	@synchronized (locks) {
+		if (!locks[bid]) locks[bid] = [NSLock new];
+		return locks[bid];
+	}
+}
+
 // A LaunchServices record's property, asked directly (an unknown selector's exception: nil / NO)
 static id prop(id rec, const char* sel) {
 	if (!rec) return nil;
@@ -138,13 +149,15 @@ ROUTINE(launch_app) {
 	LOG("Requesting launch of %s with options: %s", bid.UTF8String, o.description.UTF8String);
 	NSMutableDictionary* dbg = [NSMutableDictionary dictionary];
 	NSMutableDictionary* d = [NSMutableDictionary dictionary];
-	if (o[@"environment"]) dbg[fbsKey("FBSDebugOptionKeyEnvironment", @"__Environment")] = o[@"environment"];
-	if (o[@"arguments"]) dbg[fbsKey("FBSDebugOptionKeyArguments", @"__Arguments")] = o[@"arguments"];
-	if (o[@"stdout"]) dbg[fbsKey("FBSDebugOptionKeyStandardOutPath", @"__StandardOutPath")] = o[@"stdout"];
-	if (o[@"stderr"]) dbg[fbsKey("FBSDebugOptionKeyStandardErrorPath", @"__StandardErrorPath")] = o[@"stderr"];
-	if (o[@"wait_for_debugger"]) dbg[fbsKey("FBSDebugOptionKeyWaitForDebugger", @"__WaitForDebugger")] = o[@"wait_for_debugger"];
-	if (o[@"payload_url"]) d[fbsKey("FBSOpenApplicationOptionKeyPayloadURL", @"__PayloadURL")] = o[@"payload_url"];
-	if (o[@"enableCheckedAllocations"]) dbg[@"__EnableMTE"] = o[@"enableCheckedAllocations"];
+	// each option only of the class FrontBoard takes for it (another: left out)
+	id v;
+	if ((v = ofClass(o[@"environment"], NSDictionary.class))) dbg[fbsKey("FBSDebugOptionKeyEnvironment", @"__Environment")] = v;
+	if ((v = ofClass(o[@"arguments"], NSArray.class))) dbg[fbsKey("FBSDebugOptionKeyArguments", @"__Arguments")] = v;
+	if ((v = ofClass(o[@"stdout"], NSString.class))) dbg[fbsKey("FBSDebugOptionKeyStandardOutPath", @"__StandardOutPath")] = v;
+	if ((v = ofClass(o[@"stderr"], NSString.class))) dbg[fbsKey("FBSDebugOptionKeyStandardErrorPath", @"__StandardErrorPath")] = v;
+	if ((v = number(o[@"wait_for_debugger"]))) dbg[fbsKey("FBSDebugOptionKeyWaitForDebugger", @"__WaitForDebugger")] = v;
+	if ((v = ofClass(o[@"payload_url"], NSURL.class))) d[fbsKey("FBSOpenApplicationOptionKeyPayloadURL", @"__PayloadURL")] = v;
+	if ((v = number(o[@"enableCheckedAllocations"]))) dbg[@"__EnableMTE"] = v;
 	NSString* cpuKey = constant("FBSDebugOptionKeyPreferredCPU", nil);
 	if (cpuKey && [o[@"binpref"] isKindOfClass:NSNumber.class]) {
 		// x86Sim: the CPU type as given (CoreSimulatorUtilities' sim_cpuType maps a name to it on Apple's side)
@@ -162,11 +175,11 @@ ROUTINE(launch_app) {
 	}
 	d[fbsKey("FBSOpenApplicationOptionKeyDebuggingOptions", @"__DebugOptions")] = dbg;
 	d[fbsKey("FBSOpenApplicationOptionKeyPromptUnlockDevice", @"__PromptUnlockDevice")] = @YES;
-	if (o[@"activate_suspended"]) d[fbsKey("FBSOpenApplicationOptionKeyActivateSuspended", @"__ActivateSuspended")] = o[@"activate_suspended"];
+	if ((v = number(o[@"activate_suspended"]))) d[fbsKey("FBSOpenApplicationOptionKeyActivateSuspended", @"__ActivateSuspended")] = v;
 	d[@"revealIcon"] = @YES;
 	NSString* wd = constant("SBSOpenApplicationOptionKeyDisableWatchdog", nil);
 	if (wd) d[wd] = @YES;
-	if ([o[@"terminate_running_process"] boolValue] && running(bid)) {
+	if (truth(o[@"terminate_running_process"]) && running(bid)) {
 		NSError* e = terminateApp(bid);
 		// nothing to terminate is not a failure
 		if (e && !([e.domain isEqual:NSPOSIXErrorDomain] && e.code == ESRCH)) {
@@ -175,7 +188,11 @@ ROUTINE(launch_app) {
 			return;
 		}
 	}
-	const BOOL waits = [o[@"wait_for_debugger"] boolValue];
+	// not while install_app_data_container replaces the app's data
+	NSLock* busy = appLock(bid);
+	[busy lock];
+	[busy unlock];
+	const BOOL waits = truth(o[@"wait_for_debugger"]);
 	NSString* errDomain = constant("FBSOpenApplicationServiceErrorDomain", @"FBSOpenApplicationServiceErrorDomain");
 	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	NSError* err = nil;
@@ -281,10 +298,12 @@ static NSError* install(hs_args* a, NSDictionary** info) {
 	MSG(void, id, SEL, unsigned long)(opts, sel_getUid("setInstallTargetType:"), 1);
 	MSG(void, id, SEL, BOOL)(opts, sel_getUid("setDeveloperInstall:"), YES);
 	if ([opts respondsToSelector:sel_getUid("setUserInitiated:")]) MSG(void, id, SEL, BOOL)(opts, sel_getUid("setUserInitiated:"), YES);
-	if ([o isKindOfClass:NSDictionary.class] && [o[@"SkipWatchAppInstall"] respondsToSelector:@selector(boolValue)] &&
+	if ([o isKindOfClass:NSDictionary.class] && number(o[@"SkipWatchAppInstall"]) &&
 		[opts respondsToSelector:sel_getUid("setSkipWatchAppInstall:")])
 		MSG(void, id, SEL, BOOL)(opts, sel_getUid("setSkipWatchAppInstall:"), [o[@"SkipWatchAppInstall"] boolValue]);
-	NSString* bid = [[NSBundle bundleWithURL:url] bundleIdentifier];
+	// Info.plist read each time (NSBundle keeps a bundle's for the life of the process: a reinstall from the same path
+	// with another bundle id reported the old one)
+	NSString* bid = ofClass([NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"Info.plist"]][(__bridge NSString*)kCFBundleIdentifierKey], NSString.class);
 	NSError* err = nil;
 	for (int attempt = 0;; attempt++) {
 		dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -333,16 +352,35 @@ ROUTINE(install_app_with_info) {
 
 // ---- uninstall_app (1005): s bundle, o options -> o error
 
-// +[IXAppInstallCoordinator uninstallAppWithBundleID:requestUserConfirmation:NO ...] (x86Sim: the variant that waits
-// for the deletion, so the answer comes once the app is gone)
+// what InstallCoordination answers Apple's Bridge for an app that can't be removed
+static NSError* undeletable(NSString* bid) {
+	return posixError(EPERM, @"Failed to uninstall the requested application", [NSString stringWithFormat:@"%@ can't be removed", bid]);
+}
+
+// +[IXAppInstallCoordinator uninstallAppWithBundleID:requestUserConfirmation:NO completion:^(NSError*)], waited for,
+// with the Bridge's entitlements (InstallCoordination refuses what they don't allow). An app LaunchServices says can't
+// be deleted (the system's) is refused here first, as InstallCoordination refuses it for Apple's Bridge.
 ROUTINE(uninstall_app) {
 	framework(PF("InstallCoordination"));
 	NSString* bid = str(a, 0);
 	LOG("Request received for uninstallation of %s", bid.UTF8String);
-	NSError* err = nil;
-	BOOL ok = MSG(BOOL, id, SEL, id, BOOL, BOOL, NSError* __autoreleasing*)(cls(@"IXAppInstallCoordinator"),
-		sel_getUid("uninstallAppWithBundleID:requestUserConfirmation:waitForDeletion:error:"), bid, NO, YES, &err);
-	ANSWER(obj0, ok ? nil : err ?: posixError(EIO, @"Failed to uninstall the requested application", nil));
+	NSError* le = nil;
+	id rec = bid.length ? [alloc_(@"LSApplicationRecord") initWithBundleIdentifier:bid allowPlaceholder:NO error:&le] : nil;
+	if (rec && !flag(rec, "isDeletable")) {
+		ANSWER(obj0, undeletable(bid));
+		return;
+	}
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block NSError* err = nil;
+	void (^completion)(NSError*) = ^(NSError* e) {
+		err = e;
+		dispatch_semaphore_signal(done);
+	};
+	MSG(void, id, SEL, id, BOOL, id)(cls(@"IXAppInstallCoordinator"), sel_getUid("uninstallAppWithBundleID:requestUserConfirmation:completion:"),
+		bid, NO, completion);
+	if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC)))
+		err = posixError(ETIMEDOUT, @"Failed to uninstall the requested application", @"InstallCoordination did not answer in 600 s");
+	ANSWER(obj0, err);
 }
 
 // ---- list_apps (1011) / app_info (1012)
@@ -520,7 +558,7 @@ ROUTINE(app_icon) {
 		ANSWER(obj1, posixError(EINVAL, @"Invalid parameters format", @"Parameters must be a dictionary"));
 		return;
 	}
-	if (!o[@"preferredWidth"] || !o[@"preferredHeight"] || !o[@"preferredScale"]) {
+	if (!number(o[@"preferredWidth"]) || !number(o[@"preferredHeight"]) || !number(o[@"preferredScale"])) {
 		ANSWER(obj1, posixError(EINVAL, @"Missing required parameters",
 			@"bundleIdentifierOrPath, preferredWidth, preferredHeight, and preferredScale are required"));
 		return;
@@ -569,56 +607,130 @@ ROUTINE(app_icon) {
 
 // ---- install_app_data_container (1032): s path of an .xcappdata -> o error
 
-// The package's AppData replaces the app's data container (AppDataInfo.plist names the app). The Bridge stages a new
-// container through containermanagerd (container_create_or_lookup / container_replace) under a RunningBoard termination
-// assertion; x86Sim ends the app and replaces the container's contents in place (inferred equivalent; see BRIDGE.md).
+static NSError* dataError(long code, NSString* desc, NSString* reason, NSString* suggestion, NSError* under) {
+	NSMutableDictionary* u = [NSMutableDictionary dictionary];
+	u[NSLocalizedDescriptionKey] = desc;
+	if (reason) u[NSLocalizedFailureReasonErrorKey] = reason;
+	if (suggestion) u[NSLocalizedRecoverySuggestionErrorKey] = suggestion;
+	if (under) u[NSUnderlyingErrorKey] = under;
+	return [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:u];
+}
+
+// The package's AppData replaces the app's data container (AppDataInfo.plist names the app), under a RunningBoard
+// termination assertion on the app as the Bridge holds one (it ends the app and keeps it from starting until
+// released). The Bridge stages a new container through containermanagerd and swaps it in (container_replace); here the
+// package is copied into a staging directory beside the container (with containermanagerd's metadata file from the
+// old one), then swapped in with two renames: a failure before the swap leaves the old container as it was.
+static NSError* replaceDataContainer(NSURL* data, NSURL* container) {
+	NSFileManager* fm = NSFileManager.defaultManager;
+	NSURL* parent = container.URLByDeletingLastPathComponent;
+	NSString* tag = NSUUID.UUID.UUIDString;
+	NSURL* staging = [parent URLByAppendingPathComponent:[@".x86sim-staging-" stringByAppendingString:tag]];
+	NSURL* old = [parent URLByAppendingPathComponent:[@".x86sim-old-" stringByAppendingString:tag]];
+	NSError* e = nil;
+	NSArray* items = [fm contentsOfDirectoryAtURL:data includingPropertiesForKeys:nil options:0 error:&e];
+	if (!items) return dataError(EIO, @"Failed to install the requested app data package",
+		[NSString stringWithFormat:@"Error reading contents of xcappdata package at path %@", data.path], nil, e);
+	if (![fm createDirectoryAtURL:staging withIntermediateDirectories:NO attributes:nil error:&e])
+		return dataError(EIO, @"Failed to install the requested application data container", @"Could not create a new data container for the app to stage its contents.", nil, e);
+	NSError* fail = nil;
+	for (NSURL* item in items) {
+		if (![fm copyItemAtURL:item toURL:[staging URLByAppendingPathComponent:item.lastPathComponent] error:&e]) {
+			LOG("Error copying item from xcappdata package at path (%s): %s", item.path.UTF8String, e.description.UTF8String);
+			fail = dataError(EIO, @"Failed to install the requested app data package", @"Error copying an item from the xcappdata package", nil, e);
+			break;
+		}
+	}
+	// containermanagerd's own files in the container (its metadata), which the package does not have
+	NSArray* mine = fail ? nil : [fm contentsOfDirectoryAtURL:container includingPropertiesForKeys:nil options:0 error:&e];
+	if (!fail && !mine) fail = dataError(EIO, @"Failed to install the requested application data container", @"Could not get the existing data container location for the app.", nil, e);
+	for (NSURL* item in mine) {
+		if (fail || ![item.lastPathComponent hasPrefix:@".com.apple.mobile_container_manager"]) continue;
+		NSURL* to = [staging URLByAppendingPathComponent:item.lastPathComponent];
+		[fm removeItemAtURL:to error:nil];
+		if (![fm copyItemAtURL:item toURL:to error:&e]) fail = dataError(EIO, @"Failed to install the requested application data container", @"Could not copy the container's metadata.", nil, e);
+	}
+	if (fail) {
+		[fm removeItemAtURL:staging error:nil];
+		return fail;
+	}
+	if (rename(container.fileSystemRepresentation, old.fileSystemRepresentation) != 0) {
+		const int n = errno;
+		[fm removeItemAtURL:staging error:nil];
+		return dataError(n, @"Failed to install the requested application data container", @"Could not promote staged container.", nil, nil);
+	}
+	if (rename(staging.fileSystemRepresentation, container.fileSystemRepresentation) != 0) {
+		const int n = errno;
+		rename(old.fileSystemRepresentation, container.fileSystemRepresentation);
+		[fm removeItemAtURL:staging error:nil];
+		return dataError(n, @"Failed to install the requested application data container", @"Could not promote staged container.", nil, nil);
+	}
+	[fm removeItemAtURL:old error:nil];
+	return nil;
+}
+
+// RunningBoard's termination assertion on the app (Bridge: acquireRunningBoardTerminationAssertion): nil when it can't
+static id terminationAssertion(NSString* bid, NSError** err) {
+	id ident = MSG(id, id, SEL, id)(cls(@"RBSProcessIdentity"), sel_getUid("identityForEmbeddedApplicationIdentifier:"), bid);
+	id target = ident ? MSG(id, id, SEL, id)(cls(@"RBSTarget"), sel_getUid("targetWithProcessIdentity:"), ident) : nil;
+	id ctx = [alloc_(@"RBSTerminateContext") initWithExplanation:@"App data container install requested"];
+	if (ctx) MSG(void, id, SEL, long)(ctx, sel_getUid("setMaximumTerminationResistance:"), 40);
+	id as = target && ctx ? [alloc_(@"RBSTerminationAssertion") initWithTarget:target context:ctx] : nil;
+	if (!as) {
+		*err = posixError(ENOMEM, @"Failed to create termination assertion.", nil);
+		return nil;
+	}
+	NSError* e = nil;
+	if (!MSG(BOOL, id, SEL, NSError* __autoreleasing*)(as, sel_getUid("acquireWithError:"), &e)) {
+		LOG("Error aquiring termination assertion for %s: %s", bid.UTF8String, e.description.UTF8String);
+		*err = e;
+		return nil;
+	}
+	return as;
+}
+
 ROUTINE(install_app_data_container) {
 	NSString* path = str(a, 0);
 	NSFileManager* fm = NSFileManager.defaultManager;
 	LOG("Request received to install app data package %s", path.UTF8String);
 	NSURL* pkg = [path hasPrefix:@"/"] ? [NSURL fileURLWithPath:path] : [NSURL URLWithString:path];
 	if (!pkg) {
-		ANSWER(obj0, [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:@{ NSLocalizedDescriptionKey: @"Failed to install the requested app data package",
-			NSLocalizedFailureReasonErrorKey: @"A valid path was not provided.", NSLocalizedRecoverySuggestionErrorKey: @"Provide a valid path to the desired app data package." }]);
+		ANSWER(obj0, dataError(EINVAL, @"Failed to install the requested app data package", @"A valid path was not provided.",
+			@"Provide a valid path to the desired app data package.", nil));
 		return;
 	}
 	NSURL* infoURL = [pkg URLByAppendingPathComponent:@"AppDataInfo.plist"], *data = [pkg URLByAppendingPathComponent:@"AppData"];
 	BOOL isDir = NO;
 	const BOOL hasInfo = [fm fileExistsAtPath:infoURL.path], hasData = [fm fileExistsAtPath:data.path isDirectory:&isDir];
 	if (!hasInfo || !hasData || !isDir) {
-		ANSWER(obj0, [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:@{ NSLocalizedDescriptionKey: @"Failed to install the requested app data package",
-			NSLocalizedFailureReasonErrorKey: [NSString stringWithFormat:@"The data package was not valid. (AppDataInfo.plist exists = %@, AppData exists = %@, AppData is directory = %@)",
+		ANSWER(obj0, dataError(EINVAL, @"Failed to install the requested app data package",
+			[NSString stringWithFormat:@"The data package was not valid. (AppDataInfo.plist exists = %@, AppData exists = %@, AppData is directory = %@)",
 				hasInfo ? @"YES" : @"NO", hasData ? @"YES" : @"NO", isDir ? @"YES" : @"NO"],
-			NSLocalizedRecoverySuggestionErrorKey: @"Provide a path to a valid app data package." }]);
+			@"Provide a path to a valid app data package.", nil));
 		return;
 	}
-	NSString* bid = [NSDictionary dictionaryWithContentsOfURL:infoURL][(__bridge NSString*)kCFBundleIdentifierKey];
-	id proxy = [bid isKindOfClass:NSString.class] ? MSG(id, id, SEL, id)(cls(@"LSApplicationProxy"), sel_getUid("applicationProxyForIdentifier:"), bid) : nil;
-	NSURL* container = proxy && flag(proxy, "isInstalled") ? prop(proxy, "dataContainerURL") : nil;
+	NSString* bid = ofClass([NSDictionary dictionaryWithContentsOfURL:infoURL][(__bridge NSString*)kCFBundleIdentifierKey], NSString.class);
+	id proxy = bid ? MSG(id, id, SEL, id)(cls(@"LSApplicationProxy"), sel_getUid("applicationProxyForIdentifier:"), bid) : nil;
+	NSURL* container = proxy && flag(proxy, "isInstalled") ? ofClass(prop(proxy, "dataContainerURL"), NSURL.class) : nil;
 	if (!container) {
-		ANSWER(obj0, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT userInfo:@{ NSLocalizedDescriptionKey: @"Failed to install the requested application data container",
-			NSLocalizedFailureReasonErrorKey: @"The app data package corresponds to an app that isn't currently installed.",
-			NSLocalizedRecoverySuggestionErrorKey: @"Provide install the app first, then try again." }]);
+		ANSWER(obj0, dataError(ENOENT, @"Failed to install the requested application data container",
+			@"The app data package corresponds to an app that isn't currently installed.", @"Provide install the app first, then try again.", nil));
 		return;
 	}
-	if (running(bid)) {
-		NSError* e = terminateApp(bid);
-		if (e && running(bid)) {
-			ANSWER(obj0, [NSError errorWithDomain:NSPOSIXErrorDomain code:EBUSY userInfo:@{ NSLocalizedDescriptionKey: @"Failed to terminate the specified application",
-				NSLocalizedFailureReasonErrorKey: @"Could not acquire termination assertion for application", NSUnderlyingErrorKey: e }]);
+	NSLock* lock = appLock(bid);
+	[lock lock];
+	id assertion = nil;
+	@try {
+		NSError* e = nil;
+		assertion = terminationAssertion(bid, &e);
+		if (!assertion) {
+			ANSWER(obj0, dataError(EBUSY, @"Failed to terminate the specified application", @"Could not acquire termination assertion for application", nil, e));
 			return;
 		}
+		LOG("App data container install requested: %s", bid.UTF8String);
+		ANSWER(obj0, replaceDataContainer(data, container));
+	} @finally {
+		if (assertion) MSG(void, id, SEL)(assertion, sel_getUid("invalidate"));
+		[lock unlock];
 	}
-	NSError* e = nil;
-	for (NSURL* old in [fm contentsOfDirectoryAtURL:container includingPropertiesForKeys:nil options:0 error:nil] ?: @[])
-		if (![fm removeItemAtURL:old error:&e]) break;
-	NSArray* items = e ? nil : [fm contentsOfDirectoryAtURL:data includingPropertiesForKeys:nil options:0 error:&e];
-	for (NSURL* item in items) {
-		if (![fm copyItemAtURL:item toURL:[container URLByAppendingPathComponent:item.lastPathComponent] error:&e]) {
-			LOG("Error copying item from xcappdata package at path (%s): %s", item.path.UTF8String, e.description.UTF8String);
-			break;
-		}
-	}
-	ANSWER(obj0, e ? [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:@{ NSLocalizedDescriptionKey: @"Failed to install the requested app data package",
-		NSUnderlyingErrorKey: e }] : nil);
 }
