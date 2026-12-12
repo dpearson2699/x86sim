@@ -14,7 +14,7 @@ from (for Mach-O files: the linker recorded in `LC_BUILD_VERSION`, `lld` = Linux
 
 | What | Made | Linux today | Fix |
 |---|---|---|---|
-| `host/*/arm64{,-tvos,-watchos,-xros}/*` (simshim, simax, simnet, simaudio, simfb, indigohid, metalhostd, iosurfaced, openurl, netconfig, fpsim2host, nisimhost, fseventsd, mmhost: 64 files at the audit; since then also coremlc, ideagent, pairsimhost, simswt, xcrt: 90 files; and simhid again, x86Sim's own SimulatorHID and its Info.plist per platform: 8 files) | Linux (lld 23) | yes: `build/mac-build-arm64-shims.sh` (simax rebuilt byte-identical) | none |
+| `host/*/arm64{,-tvos,-watchos,-xros}/*` (simshim, simax, simnet, simaudio, simfb, indigohid, metalhostd, iosurfaced, openurl, netconfig, fpsim2host, nisimhost, fseventsd, mmhost: 64 files at the audit; since then also coremlc, ideagent, pairsimhost, simswt, xcrt: 90 files; and simhid again, x86Sim's own SimulatorHID and its Info.plist per platform: 8 files; simbridge, the CoreSimulatorBridge stand-in: 4 files) | Linux (lld 23) | yes: `build/mac-build-arm64-shims.sh` (simax rebuilt byte-identical) | none |
 | `host/simhost/simhost` (macOS x86_64) | Linux (lld) | yes: `build/mac-build-simhost.sh`, byte-identical | none |
 | `host/simshim/diag/arm64/*.dylib` (29 diagnostic shims) | Linux (lld) | yes: `build/mac-build-diag.sh` | none |
 | `tests/metal/arm64*/mtlprobe` | Linux (lld) | yes: `build/mac-build-arm64-shims.sh mtlprobe` | embeds `tests/metal/shaders/probe_metallib.h`, see Metal below |

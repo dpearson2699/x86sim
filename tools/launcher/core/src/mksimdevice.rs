@@ -269,6 +269,16 @@ impl Flags<'_> {
     }
 }
 
+/// x86Sim's stand-in for CoreSimulatorBridge (`program`: host/simbridge's build for the platform) as the job Apple's
+/// plist describes (label, KeepAlive) with only the service x86Sim's clients use, host_support
+fn standin_bridge(c: &Ctx, program: &Path) -> LaunchJob {
+    LaunchJob {
+        keep_alive: Some(true),
+        mach_services: services(["com.apple.CoreSimulator.host_support"]),
+        ..c.job("com.apple.CoreSimulator.bridge", vec![c.program(program)])
+    }
+}
+
 /// A job argument: a runtime job's label, or `label=program[|arg|...|mach:<service>|env:K=V|load]`, a RunAtLoad job
 /// running one of our programs (mach: entries are its MachServices, which make it on demand unless `load`)
 enum Job<'a> {
@@ -732,7 +742,11 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
 
     // Apple's CoreSimulatorBridge (the user's Xcode.xip) as the device's job, as CoreSimulator adds it: simctl's launch,
     // install, openurl talk to its host_support. Without it (not set up, X86SIM_BRIDGE=own or 0) host/openurl serves
-    // them with x86Sim's own code.
+    // them with x86Sim's own code; X86SIM_BRIDGE=standin runs x86Sim's own stand-in (host/simbridge) as that job,
+    // answering the same host_support.
+    if let crate::applesim::Bridge::Standin(program) = &bridge {
+        standin_bridge(&c, program).write(&daemons)?;
+    }
     if let crate::applesim::Bridge::Apple(pdir) = &bridge {
         let mut v = Value::from_file(pdir.join("Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist"))?;
         if let Some(p) = v.as_dictionary_mut() {
@@ -1094,5 +1108,20 @@ mod tests {
         assert_eq!(locale(&e("C.UTF-8")), "en_US");
         assert_eq!(locale(&e("sr_RS@latin")), "sr_RS");
         assert_eq!(locale(&Env::default().set("LANG", "fr_FR").set("LC_ALL", "")), "fr_FR");
+    }
+
+    #[test]
+    fn standin_bridge_job() {
+        let env = Env::default();
+        let c = Ctx { env: &env, root: "/r".into(), dev: "/d".into(), data: "/d/data".into(), runtime: "/rt".into(), platform: Platform::Ios, climb: "/../..".into() };
+        let v = plist::to_value(&standin_bridge(&c, Path::new("/r/host/simbridge/arm64/simbridge"))).unwrap();
+        let d = v.as_dictionary().unwrap();
+        assert_eq!(d.get("Label").and_then(Value::as_string), Some("com.apple.CoreSimulator.bridge"));
+        assert_eq!(d.get("KeepAlive").and_then(Value::as_boolean), Some(true));
+        let prog = d.get("ProgramArguments").and_then(Value::as_array).unwrap();
+        assert_eq!(prog.iter().filter_map(Value::as_string).collect::<Vec<_>>(), vec![format!("/../..{DV}/r/host/simbridge/arm64/simbridge")]);
+        let mach = d.get("MachServices").and_then(Value::as_dictionary).unwrap();
+        assert_eq!(mach.keys().collect::<Vec<_>>(), vec!["com.apple.CoreSimulator.host_support"]);
+        assert_eq!(d.get("StandardErrorPath").and_then(Value::as_string), Some(format!("{DV}/d/data/var/log/com.apple.CoreSimulator.bridge.log").as_str()));
     }
 }

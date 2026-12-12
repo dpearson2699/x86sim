@@ -52,6 +52,15 @@ pub fn own_hid(platform: &str) -> Option<PathBuf> {
     p.join("SimulatorHID").is_file().then_some(p)
 }
 
+/// x86Sim's own stand-in for Apple's CoreSimulatorBridge (host/simbridge/<arm64 dir>/simbridge, built here by
+/// build/mac-build-arm64-shims.sh simbridge) for the platform, when it is there: the same host_support MIG interface
+/// (docs/protocols/BRIDGE.md), run as the com.apple.CoreSimulator.bridge job with X86SIM_BRIDGE=standin
+pub fn own_bridge(platform: &str) -> Option<PathBuf> {
+    let arch = if platform == "ios" { "arm64".to_string() } else { format!("arm64-{platform}") };
+    let p = crate::aot::repo_root().join("host/simbridge").join(arch).join("simbridge");
+    p.is_file().then_some(p)
+}
+
 /// The SimulatorHID a phone's backboardd runs (SIMULATOR_HID_SYSTEM_MANAGER), decided at every boot
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hid {
@@ -126,6 +135,9 @@ pub enum Bridge {
     Apple(PathBuf),
     /// x86Sim's own in-device code (host/openurl's own.m: FrontBoard, InstallCoordination, LaunchServices, ...)
     Own,
+    /// x86Sim's stand-in for the Bridge itself (this host/simbridge build) as the device's job, answering the same
+    /// host_support; host/openurl is its client as for Apple's (X86SIM_BRIDGE=standin)
+    Standin(PathBuf),
     /// neither (X86SIM_BRIDGE=apple without Apple's parts): the app commands fail, saying why
     None(String),
 }
@@ -136,6 +148,7 @@ impl Bridge {
         match self {
             Bridge::Apple(_) => format!("Apple's CoreSimulatorBridge (CoreSimulator {} from Xcode.xip)", version().unwrap_or_else(|| "?".into())),
             Bridge::Own => "x86Sim's own (host/openurl)".into(),
+            Bridge::Standin(_) => "x86Sim's stand-in for CoreSimulatorBridge (host/simbridge)".into(),
             Bridge::None(why) => format!("none: {why}"),
         }
     }
@@ -145,6 +158,7 @@ impl Bridge {
         match self {
             Bridge::Apple(p) => format!("apple {}", p.display()),
             Bridge::Own => "own".into(),
+            Bridge::Standin(p) => format!("standin {}", p.display()),
             Bridge::None(why) => format!("none {why}"),
         }
     }
@@ -154,6 +168,7 @@ impl Bridge {
         match kind {
             "apple" if !rest.is_empty() => Some(Bridge::Apple(rest.into())),
             "own" => Some(Bridge::Own),
+            "standin" if !rest.is_empty() => Some(Bridge::Standin(rest.into())),
             "none" => Some(Bridge::None(rest.into())),
             _ => None,
         }
@@ -164,6 +179,8 @@ impl Bridge {
         match self {
             Bridge::Apple(_) => "apple",
             Bridge::Own => "own",
+            // the Bridge path (bridge.m), as for Apple's
+            Bridge::Standin(_) => "standin",
             Bridge::None(_) => "none",
         }
     }
@@ -171,18 +188,23 @@ impl Bridge {
 
 /// The app commands' device side for `platform` and X86SIM_BRIDGE (`setting`): auto (default, also empty or 1): Apple's
 /// CoreSimulatorBridge when its parts are set up, else x86Sim's own; apple: only Apple's; own, or 0 (Apple's left out,
-/// as before there was a fallback): x86Sim's own.
+/// as before there was a fallback): x86Sim's own; standin: x86Sim's stand-in for the Bridge (host/simbridge), whether
+/// or not Apple's parts are set up.
 pub fn bridge(platform: &str, setting: &str) -> Bridge {
-    bridge_in(&dir(), platform, setting)
+    bridge_in(&dir(), own_bridge(platform), platform, setting)
 }
 
-fn bridge_in(d: &Path, platform: &str, setting: &str) -> Bridge {
+fn bridge_in(d: &Path, standin: Option<PathBuf>, platform: &str, setting: &str) -> Bridge {
     let apple = || match missing_in(d, Some(platform), &REQUIRED[2..]) {
         None => Ok(d.join("Platforms").join(platform_name(platform))),
         Some(why) => Err(why),
     };
     match setting.trim().to_ascii_lowercase().as_str() {
         "own" | "x86sim" | "0" | "off" | "no" => Bridge::Own,
+        "standin" => standin.map_or_else(
+            || Bridge::None(format!("X86SIM_BRIDGE=standin: x86Sim's stand-in is not built for {platform} (build/mac-build-arm64-shims.sh simbridge)")),
+            Bridge::Standin,
+        ),
         "apple" => apple().map_or_else(|why| Bridge::None(format!("X86SIM_BRIDGE=apple: {why}")), Bridge::Apple),
         _ => apple().map_or(Bridge::Own, Bridge::Apple),
     }
@@ -428,29 +450,35 @@ mod tests {
         let d = std::env::temp_dir().join(format!("x86sim-applesim-bridge-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         // no parts: x86Sim's own; apple: none, saying why
-        assert_eq!(bridge_in(&d, "ios", ""), Bridge::Own);
-        assert_eq!(bridge_in(&d, "ios", "auto"), Bridge::Own);
-        assert!(matches!(bridge_in(&d, "ios", "apple"), Bridge::None(w) if w.starts_with("X86SIM_BRIDGE=apple: ") && w.contains("not set up")));
+        assert_eq!(bridge_in(&d, None, "ios", ""), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "ios", "auto"), Bridge::Own);
+        assert!(matches!(bridge_in(&d, None, "ios", "apple"), Bridge::None(w) if w.starts_with("X86SIM_BRIDGE=apple: ") && w.contains("not set up")));
         // Apple's SimulatorHID alone is not the Bridge
         let pd = d.join("Platforms/iphoneos");
         std::fs::create_dir_all(pd.join("Library/Frameworks/SimulatorHID.framework")).unwrap();
         std::fs::write(pd.join("Library/Frameworks/SimulatorHID.framework/SimulatorHID"), "x").unwrap();
         std::fs::write(d.join("stamp.json"), format!("{{\"format\": {FORMAT}}}")).unwrap();
-        assert_eq!(bridge_in(&d, "ios", ""), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "ios", ""), Bridge::Own);
         std::fs::create_dir_all(pd.join("usr/libexec")).unwrap();
         std::fs::write(pd.join("usr/libexec/CoreSimulatorBridge"), "x").unwrap();
-        assert!(matches!(bridge_in(&d, "ios", "apple"), Bridge::None(w) if w.contains("com.apple.CoreSimulator.bridge.plist is missing for ios")));
+        assert!(matches!(bridge_in(&d, None, "ios", "apple"), Bridge::None(w) if w.contains("com.apple.CoreSimulator.bridge.plist is missing for ios")));
         // the binary and its plist: Apple's, unless told otherwise (0 leaves Apple's out, as it did)
         std::fs::create_dir_all(pd.join("Library/LaunchDaemons")).unwrap();
         std::fs::write(pd.join("Library/LaunchDaemons/com.apple.CoreSimulator.bridge.plist"), "x").unwrap();
-        assert_eq!(bridge_in(&d, "ios", ""), Bridge::Apple(pd.clone()));
-        assert_eq!(bridge_in(&d, "ios", "apple"), Bridge::Apple(pd.clone()));
-        assert_eq!(bridge_in(&d, "ios", "own"), Bridge::Own);
-        assert_eq!(bridge_in(&d, "ios", "0"), Bridge::Own);
-        assert_eq!(bridge_in(&d, "tvos", ""), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "ios", ""), Bridge::Apple(pd.clone()));
+        assert_eq!(bridge_in(&d, None, "ios", "apple"), Bridge::Apple(pd.clone()));
+        assert_eq!(bridge_in(&d, None, "ios", "own"), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "ios", "0"), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "tvos", ""), Bridge::Own);
+        // the stand-in only when asked for, with Apple's parts or without
+        let st = Some(PathBuf::from("/r/host/simbridge/arm64/simbridge"));
+        assert_eq!(bridge_in(&d, st.clone(), "ios", ""), Bridge::Apple(pd.clone()));
+        assert_eq!(bridge_in(&d, st.clone(), "ios", "standin"), Bridge::Standin(st.clone().unwrap()));
+        assert!(matches!(bridge_in(&d, None, "ios", "standin"), Bridge::None(w) if w.contains("stand-in is not built for ios")));
         // parts of an older x86Sim count as missing
         std::fs::write(d.join("stamp.json"), "{\"format\": 0}").unwrap();
-        assert_eq!(bridge_in(&d, "ios", ""), Bridge::Own);
+        assert_eq!(bridge_in(&d, None, "ios", ""), Bridge::Own);
+        assert_eq!(bridge_in(&d, st.clone(), "ios", "standin"), Bridge::Standin(st.unwrap()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -459,7 +487,7 @@ mod tests {
         for h in [Hid::Apple("/a/SimulatorHID.framework".into()), Hid::Own("/r/host/simhid/arm64/SimulatorHID.framework".into()), Hid::None("X86SIM_HID=apple: not set up".into()), Hid::None(String::new())] {
             assert_eq!(Hid::parse(&h.record()), Some(h));
         }
-        for b in [Bridge::Apple("/a/Platforms/iphoneos".into()), Bridge::Own, Bridge::None("X86SIM_BRIDGE=apple: missing".into())] {
+        for b in [Bridge::Apple("/a/Platforms/iphoneos".into()), Bridge::Own, Bridge::Standin("/r/host/simbridge/arm64/simbridge".into()), Bridge::None("X86SIM_BRIDGE=apple: missing".into())] {
             assert_eq!(Bridge::parse(&b.record()), Some(b));
         }
         // a setting is not a record (mksimdevice then decides itself)
@@ -467,6 +495,7 @@ mod tests {
             assert_eq!(Hid::parse(s).filter(|h| !matches!(h, Hid::None(_))), None, "{s}");
         }
         assert_eq!(Bridge::Own.job_mode(), "own");
+        assert_eq!(Bridge::Standin("/s".into()).job_mode(), "standin");
         // sim.env's record
         let d = std::env::temp_dir().join(format!("x86sim-applesim-rec-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -544,5 +573,41 @@ mod tests {
         assert!(extract_into(&xcode_app, &out_app, &[("Contents/none".into(), d.join("m-app/none"))], &mut |_| {}).is_err());
         assert_eq!(problem_in(&out_app, None), None);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The host_support routine table in its three places (the stand-in's wire host/simbridge/hswire.h, the client
+    /// host/openurl/bridge.m, docs/protocols/BRIDGE.md) agrees, and the doc's request / reply sizes (Apple's MIG
+    /// stubs') follow from each routine's arguments as hswire.h lays them out
+    #[test]
+    fn host_support_tables_agree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        let entry = regex_lite::Regex::new(r#"\{ "(\w+)", (\d+), "(\w*)", "(\w*)" \}"#).unwrap();
+        let table = |src: &str| -> Vec<(u32, String, String, String)> {
+            entry.captures_iter(src).map(|c| (c[2].parse().unwrap(), c[1].into(), c[3].into(), c[4].into())).collect()
+        };
+        let wire = table(&read("host/simbridge/hswire.h"));
+        let client = table(&read("host/openurl/bridge.m"));
+        let row = regex_lite::Regex::new(r"(?m)^\| (\d{4}) \| (\w+) \| (\w*) ?\| (\w*) ?\| (0x[0-9a-f]+) \| (\d+) \|$").unwrap();
+        let doc: Vec<_> = row.captures_iter(&read("docs/protocols/BRIDGE.md")).map(|c| {
+            (c[1].parse::<u32>().unwrap(), c[2].to_string(), c[3].to_string(), c[4].to_string(),
+             usize::from_str_radix(&c[5][2..], 16).unwrap(), c[6].parse::<usize>().unwrap())
+        }).collect();
+        assert_eq!((wire.len(), client.len(), doc.len()), (51, 51, 51));
+        for (k, w) in wire.iter().enumerate() {
+            assert_eq!(w.0, 1000 + k as u32, "{}", w.1);
+            let (c, d) = (&client[k], &doc[k]);
+            assert_eq!((&c.0, &c.1, &c.2), (&w.0, &w.1, &w.2), "bridge.m: {}", w.1);
+            // bridge.m reads 1038's and 1047's plain u32 answers as a u64 (docs/protocols/BRIDGE.md)
+            assert_eq!(if c.3 == "q" && w.3 == "u" { "u" } else { c.3.as_str() }, w.3, "bridge.m out: {}", w.1);
+            assert_eq!((d.0, &d.1, &d.2, &d.3), (w.0, &w.1, &w.2, &w.3), "BRIDGE.md: {}", w.1);
+            let n = |s: &str, ch: char| s.chars().filter(|&x| x == ch).count();
+            let obj = w.2.contains('o');
+            let req = 0x18 + if obj { 4 + 16 } else { 0 } + if w.2.is_empty() { 0 } else { 8 }
+                + w.2.chars().map(|ch| match ch { 's' => 0x800, 'i' | 'o' => 4, _ => 8 }).sum::<usize>();
+            let objs = n(&w.3, 'o');
+            let rep = if objs > 0 { 0x18 + 4 + objs * 16 + 8 + n(&w.3, 'i') * 4 + objs * 4 } else { 0x24 + n(&w.3, 'q') * 8 + n(&w.3, 'u') * 4 };
+            assert_eq!((req, rep), (d.4, d.5), "sizes: {}", w.1);
+        }
     }
 }
